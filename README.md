@@ -11,6 +11,7 @@ Automatic ambient-light control and manual brightness control.
 - Rounds automatic targets to 10% steps to reduce flicker.
 - Hardcodes the allowed screen brightness range to 20% through 80%.
 - Checks the ambient light every 5 minutes by default.
+- Does nothing automatically while the laptop lid is closed.
 - Suppresses automatic control for 30 minutes after a manual adjustment.
 - Uses `/sys/class/backlight/amdgpu_bl1`, falling back to
   `/sys/class/backlight/intel_backlight`.

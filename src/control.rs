@@ -6,7 +6,7 @@ use std::{
 use crate::{
     ambient::AmbientLightSensor,
     backlight::{Backlight, MAX_BRIGHTNESS_PERCENT, MIN_BRIGHTNESS_PERCENT},
-    log,
+    lid, log,
     state::RuntimeState,
 };
 
@@ -20,6 +20,10 @@ pub fn auto_once(
     state: &RuntimeState,
     dry_run: bool,
 ) -> Result<(), Box<dyn Error>> {
+    if lid::is_closed()? {
+        return Ok(());
+    }
+
     let now = SystemTime::now();
     if let Some(remaining) = state.suppression_remaining(now)? {
         log_suppressed(remaining);
@@ -59,6 +63,11 @@ pub fn auto_once(
         log(format!(
             "dry-run: ambient={lux:.2} lux target={target}% current={current}%"
         ));
+        return Ok(());
+    }
+
+    // The lid may have closed after the initial check.
+    if lid::is_closed()? {
         return Ok(());
     }
 
