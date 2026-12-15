@@ -1,9 +1,10 @@
-use std::{error::Error, process, thread, time::SystemTime};
+use std::{error::Error, process, time::SystemTime};
 
 use autobl::{
     backlight::Backlight,
     cli::{self, Command, Options},
     control, log,
+    signal::SignalWakeup,
     state::{MANUAL_SUPPRESSION, RuntimeState},
 };
 
@@ -58,6 +59,8 @@ fn run_auto(
     options: &Options,
     state: &RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
+    let wakeup = SignalWakeup::install()?;
+
     let _daemon_lock = match state.try_daemon_lock()? {
         Some(lock) => lock,
         None => {
@@ -85,7 +88,9 @@ fn run_auto(
         if let Err(error) = control::auto_once(state, options.dry_run) {
             log(format!("automatic adjustment failed: {error}"));
         }
-        thread::sleep(options.interval);
+        if wakeup.wait(options.interval)? {
+            log("received SIGUSR1; checking ambient light immediately");
+        }
     }
 }
 
