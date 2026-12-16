@@ -4,11 +4,15 @@ use autobl::{
     backlight::Backlight,
     cli::{self, Command, Options},
     control, log,
-    signal::SignalWakeup,
     state::{MANUAL_SUPPRESSION, RuntimeState},
 };
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::{MissedTickBehavior, interval},
+};
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match cli::parse(&args) {
         Ok(options) => options,
@@ -32,15 +36,18 @@ fn main() {
     }
 
     let state = RuntimeState::new();
-    if let Err(error) = run(options, &state) {
+    if let Err(error) = run(options, &state).await {
         log(error);
         process::exit(1);
     }
 }
 
-fn run(options: Options, state: &RuntimeState) -> Result<(), Box<dyn Error>> {
+async fn run(
+    options: Options,
+    state: &RuntimeState,
+) -> Result<(), Box<dyn Error>> {
     match options.command {
-        Command::Auto => run_auto(&options, state),
+        Command::Auto => run_auto(&options, state).await,
         Command::Set(percent) => {
             set_brightness(state, percent, options.dry_run)
         }
@@ -55,12 +62,10 @@ fn run(options: Options, state: &RuntimeState) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn run_auto(
+async fn run_auto(
     options: &Options,
     state: &RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
-    let wakeup = SignalWakeup::install()?;
-
     let _daemon_lock = match state.try_daemon_lock()? {
         Some(lock) => lock,
         None => {
@@ -72,6 +77,10 @@ fn run_auto(
     if options.once {
         return control::auto_once(state, options.dry_run);
     }
+
+    let mut interval = interval(options.interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut sigusr1 = signal(SignalKind::user_defined1())?;
 
     log(format!(
         "automatic mode started: interval={}s, brightness range={}..{}%",
@@ -85,11 +94,30 @@ fn run_auto(
     ));
 
     loop {
-        if let Err(error) = control::auto_once(state, options.dry_run) {
-            log(format!("automatic adjustment failed: {error}"));
+        tokio::select! {
+            _ = interval.tick() => {
+                check_ambient_light(state, options.dry_run).await;
+            }
+            _ = sigusr1.recv() => {
+                log("received SIGUSR1; checking ambient light immediately");
+                check_ambient_light(state, options.dry_run).await;
+            }
         }
-        if wakeup.wait(options.interval)? {
-            log("received SIGUSR1; checking ambient light immediately");
+    }
+}
+
+async fn check_ambient_light(state: &RuntimeState, dry_run: bool) {
+    let state = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        control::auto_once(&state, dry_run).map_err(|error| error.to_string())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log(format!("automatic adjustment failed: {error}")),
+        Err(error) => {
+            log(format!("automatic adjustment task failed: {error}"));
         }
     }
 }

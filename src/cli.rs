@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -41,7 +41,7 @@ Commands:
 Options:
   --once             Run one automatic adjustment and exit.
   --dry-run          Report what would change without writing brightness.
-  --interval SEC     Automatic check interval; default is 300 seconds.
+  --interval SEC     Automatic check interval; default is 60 seconds.
   -h, --help         Show this help.
   -V, --version      Show the version.
 
@@ -191,10 +191,16 @@ mod tests {
     #[test]
     fn parses_auto_options() {
         let options =
-            parse(&args(&["--once", "--dry-run", "--interval", "60"])).unwrap();
+            parse(&args(&["--once", "--dry-run", "--interval", "30"])).unwrap();
         assert_eq!(options.command, Command::Auto);
         assert!(options.once);
         assert!(options.dry_run);
+        assert_eq!(options.interval, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn defaults_to_a_one_minute_interval() {
+        let options = parse(&args(&[])).unwrap();
         assert_eq!(options.interval, Duration::from_secs(60));
     }
 

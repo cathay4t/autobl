@@ -4,7 +4,6 @@ pub mod cli;
 pub mod control;
 pub mod lid;
 pub mod logind;
-pub mod signal;
 pub mod state;
 
 use std::fmt::Display;
