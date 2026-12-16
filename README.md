@@ -10,9 +10,16 @@ Automatic ambient-light control and manual brightness control.
 - Maps illuminance with the same quadratic curve as `auto_bl`.
 - Rounds automatic targets to 10% steps to reduce flicker.
 - Hardcodes the allowed screen brightness range to 20% through 80%.
-- Checks the ambient light every minute by default.
-- Handles `SIGUSR1` by running an immediate ambient-light check without
-  waiting for the next interval.
+- Checks every 10 seconds, but at those checks only changes brightness when
+  the target differs by at least 40 percentage points. For example, a change
+  from 20% to 60% is applied immediately.
+- Every 60 seconds, also applies smaller changes when the target differs by
+  at least 10 percentage points.
+- Runs silently: automatic mode writes no periodic status logs.
+- Caches device discovery and sensor calibration to keep periodic checks
+  cheap.
+- Handles `SIGUSR1` by running an immediate normal-threshold check without
+  waiting for the next timer tick.
 - Does nothing automatically while the laptop lid is closed.
 - Suppresses automatic control for 30 minutes after a manual adjustment.
 - Uses `/sys/class/backlight/amdgpu_bl1`, falling back to
@@ -58,11 +65,10 @@ Useful one-shot and test options:
 autobl --once --dry-run
 autobl --dry-run s 75
 autobl --dry-run up 5
-autobl --interval 60
 ```
 
-`--once` performs one automatic adjustment and exits. `--interval` changes
-the automatic check interval from its default of 60 seconds.
+`--once` performs one automatic check using the normal 10% threshold and
+exits. `--dry-run` prevents brightness writes and produces no status output.
 
 To trigger an immediate ambient-light check in the running daemon:
 
@@ -70,7 +76,7 @@ To trigger an immediate ambient-light check in the running daemon:
 kill -USR1 "$(pidof autobl)"
 ```
 
-The normal lid, suppression, and deadband rules still apply.
+The normal lid, suppression, and change-threshold rules still apply.
 
 ## Runtime state
 

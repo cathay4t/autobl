@@ -13,6 +13,7 @@ const SCALE_EPSILON: f64 = 1e-9;
 #[derive(Debug, Clone)]
 pub struct AmbientLightSensor {
     directory: PathBuf,
+    scale: f64,
 }
 
 impl AmbientLightSensor {
@@ -29,7 +30,8 @@ impl AmbientLightSensor {
                 continue;
             };
             if name.trim() == ALS_NAME {
-                return Ok(Self { directory });
+                let scale = read_scale(&directory)?;
+                return Ok(Self { directory, scale });
             }
         }
 
@@ -41,26 +43,29 @@ impl AmbientLightSensor {
 
     pub fn read_lux(&self) -> io::Result<f64> {
         let raw = read_number(&self.directory.join("in_illuminance_raw"))?;
-        let scale =
-            match read_number(&self.directory.join("in_illuminance_scale")) {
-                Ok(scale) => scale,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 1.0,
-                Err(error) => return Err(error),
-            };
-
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid ambient-light scale: {scale}"),
-            ));
-        }
-
-        Ok(raw * effective_scale(scale))
+        Ok(raw * self.scale)
     }
 
     pub fn directory(&self) -> &Path {
         &self.directory
     }
+}
+
+fn read_scale(directory: &Path) -> io::Result<f64> {
+    let scale = match read_number(&directory.join("in_illuminance_scale")) {
+        Ok(scale) => scale,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 1.0,
+        Err(error) => return Err(error),
+    };
+
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid ambient-light scale: {scale}"),
+        ));
+    }
+
+    Ok(effective_scale(scale))
 }
 
 /// The kernel HID descriptor on this laptop reports 0.1 lux per count, but
@@ -85,6 +90,11 @@ fn read_number(path: &Path) -> io::Result<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        env,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
     use super::*;
 
     #[test]
@@ -98,5 +108,32 @@ mod tests {
         assert_eq!(effective_scale(1.0), 1.0);
         assert_eq!(effective_scale(0.5), 0.5);
         assert_eq!(effective_scale(2.0), 2.0);
+    }
+
+    #[test]
+    fn discovery_caches_the_corrected_scale() {
+        let directory = temporary_directory("scale");
+        let device = directory.join("iio:device0");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("name"), "als\n").unwrap();
+        fs::write(device.join("in_illuminance_scale"), "0.1\n").unwrap();
+        fs::write(device.join("in_illuminance_raw"), "123\n").unwrap();
+
+        let sensor = AmbientLightSensor::discover_in(&directory).unwrap();
+        fs::write(device.join("in_illuminance_raw"), "50\n").unwrap();
+
+        assert_eq!(sensor.read_lux().unwrap(), 50.0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn temporary_directory(name: &str) -> PathBuf {
+        env::temp_dir().join(format!(
+            "autobl-ambient-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
     }
 }

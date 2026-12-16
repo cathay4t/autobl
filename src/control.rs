@@ -1,83 +1,157 @@
-use std::{
-    error::Error,
-    time::{Duration, SystemTime},
-};
+use std::{error::Error, time::SystemTime};
 
 use crate::{
     ambient::AmbientLightSensor,
     backlight::{Backlight, MAX_BRIGHTNESS_PERCENT, MIN_BRIGHTNESS_PERCENT},
-    lid, log,
+    lid::LidSwitch,
     state::RuntimeState,
 };
 
+pub const FAST_CHANGE_PERCENT: u64 = 40;
+pub const NORMAL_CHANGE_PERCENT: u64 = 10;
+
 const MIN_LUX: f64 = 1.0;
 const MAX_LUX: f64 = 133.0;
-const DEADBAND_PERCENT: u64 = 2;
 const AUTOMATIC_STEP_PERCENT: u64 = 10;
 
-/// Run one automatic brightness adjustment.
-pub fn auto_once(
-    state: &RuntimeState,
+/// Long-lived automatic controller. Device discovery and the sensor scale are
+/// cached so periodic checks only perform the reads needed for the decision.
+pub struct AutomaticControl {
+    state: RuntimeState,
     dry_run: bool,
-) -> Result<(), Box<dyn Error>> {
-    if lid::is_closed()? {
-        return Ok(());
+    lid: Option<LidSwitch>,
+    lid_discovered: bool,
+    sensor: Option<AmbientLightSensor>,
+    backlight: Option<Backlight>,
+}
+
+impl AutomaticControl {
+    pub fn new(state: RuntimeState, dry_run: bool) -> Self {
+        Self {
+            state,
+            dry_run,
+            lid: None,
+            lid_discovered: false,
+            sensor: None,
+            backlight: None,
+        }
     }
 
-    let now = SystemTime::now();
-    if let Some(remaining) = state.suppression_remaining(now)? {
-        log_suppressed(remaining);
-        return Ok(());
+    /// Adjust brightness only when the target differs from the current value
+    /// by at least `minimum_change` percentage points.
+    pub fn check(&mut self, minimum_change: u64) -> Result<(), Box<dyn Error>> {
+        if self.lid_closed()? {
+            return Ok(());
+        }
+
+        let Some(_adjustment_guard) = self.state.try_adjustment_lock()? else {
+            return Ok(());
+        };
+
+        // Manual commands take the same adjustment lock before recording the
+        // suppression deadline, so one check under the lock is sufficient.
+        if self
+            .state
+            .suppression_remaining(SystemTime::now())?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let lux = self.read_lux()?;
+        let target = target_percent(lux);
+        let current = self.current_percent()?;
+
+        if !needs_adjustment(current, target, minimum_change) {
+            return Ok(());
+        }
+        if self.dry_run {
+            return Ok(());
+        }
+
+        // The lid may have closed after the initial check.
+        if self.lid_closed()? {
+            return Ok(());
+        }
+
+        self.set_brightness(target)?;
+        Ok(())
     }
 
-    let Some(_adjustment_guard) = state.try_adjustment_lock()? else {
-        log(
-            "brightness adjustment is already in progress; skipping this cycle",
-        );
-        return Ok(());
-    };
+    fn lid_closed(&mut self) -> Result<bool, Box<dyn Error>> {
+        if !self.lid_discovered {
+            self.lid = LidSwitch::discover()?;
+            self.lid_discovered = true;
+        }
 
-    // A manual command may have completed after the first check but before
-    // this process acquired the adjustment lock. Check again under the lock.
-    let now = SystemTime::now();
-    if let Some(remaining) = state.suppression_remaining(now)? {
-        log_suppressed(remaining);
-        return Ok(());
+        let Some(lid) = self.lid.as_ref() else {
+            return Ok(false);
+        };
+
+        match lid.is_closed() {
+            Ok(closed) => Ok(closed),
+            Err(error) => {
+                self.lid = None;
+                self.lid_discovered = false;
+                Err(error.into())
+            }
+        }
     }
 
-    let sensor = AmbientLightSensor::discover()?;
-    let lux = sensor.read_lux()?;
-    let target = target_percent(lux);
-    let backlight = Backlight::discover()?;
-    let current = backlight.current_percent()?;
+    fn read_lux(&mut self) -> Result<f64, Box<dyn Error>> {
+        if self.sensor.is_none() {
+            self.sensor = Some(AmbientLightSensor::discover()?);
+        }
 
-    if !needs_adjustment(current, target) {
-        log(format!(
-            "ambient={lux:.2} lux target={target}% current={current}% (within \
-             deadband)"
-        ));
-        return Ok(());
+        let result = self
+            .sensor
+            .as_ref()
+            .expect("sensor was just set")
+            .read_lux();
+        match result {
+            Ok(lux) => Ok(lux),
+            Err(error) => {
+                self.sensor = None;
+                Err(error.into())
+            }
+        }
     }
 
-    if dry_run {
-        log(format!(
-            "dry-run: ambient={lux:.2} lux target={target}% current={current}%"
-        ));
-        return Ok(());
+    fn current_percent(&mut self) -> Result<u64, Box<dyn Error>> {
+        if self.backlight.is_none() {
+            self.backlight = Some(Backlight::discover()?);
+        }
+
+        let result = self
+            .backlight
+            .as_ref()
+            .expect("backlight was just set")
+            .current_percent();
+        match result {
+            Ok(percent) => Ok(percent),
+            Err(error) => {
+                self.backlight = None;
+                Err(error.into())
+            }
+        }
     }
 
-    // The lid may have closed after the initial check.
-    if lid::is_closed()? {
-        return Ok(());
-    }
+    fn set_brightness(&mut self, percent: u64) -> Result<(), Box<dyn Error>> {
+        if self.backlight.is_none() {
+            self.backlight = Some(Backlight::discover()?);
+        }
 
-    let raw = backlight.set_percent(target)?;
-    let written = backlight.percent_for_raw(raw);
-    log(format!(
-        "ambient={lux:.2} lux target={target}% current was {current}% (set to \
-         {written}%)"
-    ));
-    Ok(())
+        let result = self
+            .backlight
+            .as_ref()
+            .expect("backlight was just set")
+            .set_percent(percent);
+        if result.is_err() {
+            self.backlight = None;
+        }
+        result?;
+        Ok(())
+    }
 }
 
 /// Map ambient illuminance to one of the allowed automatic brightness levels.
@@ -105,18 +179,10 @@ fn quantize_to_step(percent: u64) -> u64 {
         .clamp(MIN_BRIGHTNESS_PERCENT, MAX_BRIGHTNESS_PERCENT)
 }
 
-fn needs_adjustment(current: u64, target: u64) -> bool {
+fn needs_adjustment(current: u64, target: u64, minimum_change: u64) -> bool {
     let current_is_in_range =
         (MIN_BRIGHTNESS_PERCENT..=MAX_BRIGHTNESS_PERCENT).contains(&current);
-    !current_is_in_range || current.abs_diff(target) > DEADBAND_PERCENT
-}
-
-fn log_suppressed(remaining: Duration) {
-    let minutes = remaining.as_secs().div_ceil(60).max(1);
-    log(format!(
-        "automatic adjustment suppressed by a manual change for another \
-         {minutes} minute(s)"
-    ));
+    !current_is_in_range || current.abs_diff(target) >= minimum_change
 }
 
 #[cfg(test)]
@@ -159,12 +225,24 @@ mod tests {
     }
 
     #[test]
-    fn deadband_does_not_leave_brightness_outside_the_allowed_range() {
-        assert!(!needs_adjustment(80, 78));
-        assert!(!needs_adjustment(20, 21));
-        assert!(needs_adjustment(81, 79));
-        assert!(needs_adjustment(19, 20));
-        assert!(needs_adjustment(50, 53));
+    fn fast_checks_require_a_forty_point_change() {
+        assert!(needs_adjustment(20, 60, FAST_CHANGE_PERCENT));
+        assert!(needs_adjustment(20, 80, FAST_CHANGE_PERCENT));
+        assert!(!needs_adjustment(20, 50, FAST_CHANGE_PERCENT));
+        assert!(!needs_adjustment(30, 60, FAST_CHANGE_PERCENT));
+    }
+
+    #[test]
+    fn normal_checks_require_a_ten_point_change() {
+        assert!(needs_adjustment(20, 30, NORMAL_CHANGE_PERCENT));
+        assert!(needs_adjustment(20, 60, NORMAL_CHANGE_PERCENT));
+        assert!(!needs_adjustment(20, 29, NORMAL_CHANGE_PERCENT));
+    }
+
+    #[test]
+    fn brightness_outside_the_allowed_range_is_always_corrected() {
+        assert!(needs_adjustment(19, 20, NORMAL_CHANGE_PERCENT));
+        assert!(needs_adjustment(81, 80, FAST_CHANGE_PERCENT));
     }
 
     #[test]

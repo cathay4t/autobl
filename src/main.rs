@@ -1,17 +1,27 @@
-use std::{error::Error, process, time::SystemTime};
+use std::{
+    error::Error,
+    process,
+    time::{Duration, SystemTime},
+};
 
 use autobl::{
     backlight::Backlight,
     cli::{self, Command, Options},
-    control, log,
-    state::{MANUAL_SUPPRESSION, RuntimeState},
+    control::{AutomaticControl, FAST_CHANGE_PERCENT, NORMAL_CHANGE_PERCENT},
+    state::RuntimeState,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    time::{MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval_at},
 };
 
-#[tokio::main]
+const FAST_CHECK_SECONDS: u64 = 10;
+const NORMAL_CHECK_SECONDS: u64 = 60;
+const NORMAL_CHECK_TICKS: u64 = NORMAL_CHECK_SECONDS / FAST_CHECK_SECONDS;
+const FAST_CHECK_INTERVAL: Duration = Duration::from_secs(FAST_CHECK_SECONDS);
+const _: () = assert!(NORMAL_CHECK_SECONDS.is_multiple_of(FAST_CHECK_SECONDS));
+
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match cli::parse(&args) {
@@ -37,7 +47,7 @@ async fn main() {
 
     let state = RuntimeState::new();
     if let Err(error) = run(options, &state).await {
-        log(error);
+        eprintln!("autobl: {error}");
         process::exit(1);
     }
 }
@@ -68,57 +78,42 @@ async fn run_auto(
 ) -> Result<(), Box<dyn Error>> {
     let _daemon_lock = match state.try_daemon_lock()? {
         Some(lock) => lock,
-        None => {
-            log("another automatic-control process is already running");
-            return Ok(());
-        }
+        None => return Ok(()),
     };
 
+    let mut control = AutomaticControl::new(state.clone(), options.dry_run);
     if options.once {
-        return control::auto_once(state, options.dry_run);
+        return control.check(NORMAL_CHANGE_PERCENT);
     }
 
-    let mut interval = interval(options.interval);
+    // Apply the normal threshold once at startup, then use a single 10-second
+    // timer for both cadences. Every sixth tick gets the normal threshold.
+    let _ = control.check(NORMAL_CHANGE_PERCENT);
+
+    let mut interval =
+        interval_at(Instant::now() + FAST_CHECK_INTERVAL, FAST_CHECK_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut sigusr1 = signal(SignalKind::user_defined1())?;
-
-    log(format!(
-        "automatic mode started: interval={}s, brightness range={}..{}%",
-        options.interval.as_secs(),
-        autobl::backlight::MIN_BRIGHTNESS_PERCENT,
-        autobl::backlight::MAX_BRIGHTNESS_PERCENT,
-    ));
-    log(format!(
-        "runtime state directory: {}",
-        state.directory().display()
-    ));
+    let mut tick: u64 = 0;
 
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                check_ambient_light(state, options.dry_run).await;
+                tick = tick.wrapping_add(1);
+                let _ = control.check(threshold_for_tick(tick));
             }
             _ = sigusr1.recv() => {
-                log("received SIGUSR1; checking ambient light immediately");
-                check_ambient_light(state, options.dry_run).await;
+                let _ = control.check(NORMAL_CHANGE_PERCENT);
             }
         }
     }
 }
 
-async fn check_ambient_light(state: &RuntimeState, dry_run: bool) {
-    let state = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        control::auto_once(&state, dry_run).map_err(|error| error.to_string())
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => log(format!("automatic adjustment failed: {error}")),
-        Err(error) => {
-            log(format!("automatic adjustment task failed: {error}"));
-        }
+fn threshold_for_tick(tick: u64) -> u64 {
+    if tick.is_multiple_of(NORMAL_CHECK_TICKS) {
+        NORMAL_CHANGE_PERCENT
+    } else {
+        FAST_CHANGE_PERCENT
     }
 }
 
@@ -129,21 +124,14 @@ fn set_brightness(
 ) -> Result<(), Box<dyn Error>> {
     let backlight = Backlight::discover()?;
     let target_raw = backlight.raw_for_percent(percent as u64);
-    let target = backlight.percent_for_raw(target_raw);
 
     if dry_run {
-        log(format!("dry-run: would set brightness to {target}%"));
         return Ok(());
     }
 
     let _adjustment_guard = state.lock_adjustment()?;
-    let written_raw = backlight.set_raw(target_raw)?;
-    let written = backlight.percent_for_raw(written_raw);
-    suppress_auto(state, SystemTime::now())?;
-    log(format!(
-        "set brightness to {written}% (raw {written_raw}/{})",
-        backlight.max_raw()
-    ));
+    backlight.set_raw(target_raw)?;
+    suppress_auto(state)?;
     Ok(())
 }
 
@@ -165,38 +153,19 @@ fn change_brightness(
     let current_raw = backlight.current_raw()?;
     let target_raw =
         backlight.raw_after_change(current_raw, amount as u64, increase);
-    let current = backlight.percent_for_raw(current_raw);
-    let target = backlight.percent_for_raw(target_raw);
-    let action = if increase { "increase" } else { "decrease" };
 
     if dry_run {
-        log(format!(
-            "dry-run: would {action} brightness from {current}% to {target}%"
-        ));
         return Ok(());
     }
 
-    let written_raw = backlight.set_raw(target_raw)?;
-    let written = backlight.percent_for_raw(written_raw);
-    suppress_auto(state, SystemTime::now())?;
+    backlight.set_raw(target_raw)?;
+    suppress_auto(state)?;
     drop(adjustment_guard);
-    log(format!(
-        "{action} brightness from {current}% to {written}% (raw \
-         {written_raw}/{})",
-        backlight.max_raw()
-    ));
     Ok(())
 }
 
-fn suppress_auto(
-    state: &RuntimeState,
-    now: SystemTime,
-) -> Result<(), Box<dyn Error>> {
-    state.mark_manual_adjustment(now)?;
-    log(format!(
-        "automatic adjustment suppressed for {} minutes",
-        MANUAL_SUPPRESSION.as_secs() / 60
-    ));
+fn suppress_auto(state: &RuntimeState) -> Result<(), Box<dyn Error>> {
+    state.mark_manual_adjustment(SystemTime::now())?;
     Ok(())
 }
 
@@ -204,4 +173,19 @@ fn print_current() -> Result<(), Box<dyn Error>> {
     let backlight = Backlight::discover()?;
     println!("{}", backlight.current_percent()?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sixth_tick_uses_the_normal_threshold() {
+        assert_eq!(NORMAL_CHECK_TICKS, 6);
+        for tick in 1..=5 {
+            assert_eq!(threshold_for_tick(tick), FAST_CHANGE_PERCENT);
+        }
+        assert_eq!(threshold_for_tick(6), NORMAL_CHANGE_PERCENT);
+        assert_eq!(threshold_for_tick(12), NORMAL_CHANGE_PERCENT);
+    }
 }

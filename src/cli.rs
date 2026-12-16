@@ -1,7 +1,3 @@
-use std::time::Duration;
-
-pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Auto,
@@ -18,13 +14,12 @@ pub struct Options {
     pub command: Command,
     pub dry_run: bool,
     pub once: bool,
-    pub interval: Duration,
 }
 
 pub fn usage() -> &'static str {
     "\
 Usage:
-  autobl [--once] [--dry-run] [--interval SECONDS]
+  autobl [--once] [--dry-run]
   autobl s PERCENT [--dry-run]
   autobl up PERCENT [--dry-run]
   autobl down PERCENT [--dry-run]
@@ -39,9 +34,8 @@ Commands:
   c, current         Print the current brightness percentage.
 
 Options:
-  --once             Run one automatic adjustment and exit.
-  --dry-run          Report what would change without writing brightness.
-  --interval SEC     Automatic check interval; default is 60 seconds.
+  --once             Run one automatic check and exit.
+  --dry-run          Do not write brightness changes.
   -h, --help         Show this help.
   -V, --version      Show the version.
 
@@ -52,8 +46,6 @@ Manual adjustments suppress automatic control for 30 minutes.
 pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut dry_run = false;
     let mut once = false;
-    let mut interval = DEFAULT_INTERVAL;
-    let mut interval_set = false;
     let mut positional = Vec::new();
 
     let mut index = 0;
@@ -65,7 +57,6 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     command: Command::Help,
                     dry_run,
                     once,
-                    interval,
                 });
             }
             "-V" | "--version" => {
@@ -73,24 +64,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     command: Command::Version,
                     dry_run,
                     once,
-                    interval,
                 });
             }
             "--dry-run" => dry_run = true,
             "--once" => once = true,
-            "--interval" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or_else(|| "--interval requires a value".to_owned())?;
-                interval = parse_interval(value)?;
-                interval_set = true;
-            }
-            _ if arg.starts_with("--interval=") => {
-                let value = &arg["--interval=".len()..];
-                interval = parse_interval(value)?;
-                interval_set = true;
-            }
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown option: {arg}"));
             }
@@ -134,15 +111,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     if once && command != Command::Auto {
         return Err("--once is only valid for automatic mode".to_owned());
     }
-    if interval_set && command != Command::Auto {
-        return Err("--interval is only valid for automatic mode".to_owned());
-    }
-
     Ok(Options {
         command,
         dry_run,
         once,
-        interval,
     })
 }
 
@@ -154,16 +126,6 @@ fn parse_percent(value: &str) -> Result<u32, String> {
         return Err(format!("percentage must be between 0 and 100: {value}"));
     }
     Ok(percent)
-}
-
-fn parse_interval(value: &str) -> Result<Duration, String> {
-    let seconds = value
-        .parse::<u64>()
-        .map_err(|_| format!("invalid interval: {value}"))?;
-    if seconds == 0 {
-        return Err("interval must be greater than zero".to_owned());
-    }
-    Ok(Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
@@ -190,18 +152,10 @@ mod tests {
 
     #[test]
     fn parses_auto_options() {
-        let options =
-            parse(&args(&["--once", "--dry-run", "--interval", "30"])).unwrap();
+        let options = parse(&args(&["--once", "--dry-run"])).unwrap();
         assert_eq!(options.command, Command::Auto);
         assert!(options.once);
         assert!(options.dry_run);
-        assert_eq!(options.interval, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn defaults_to_a_one_minute_interval() {
-        let options = parse(&args(&[])).unwrap();
-        assert_eq!(options.interval, Duration::from_secs(60));
     }
 
     #[test]
@@ -214,6 +168,10 @@ mod tests {
     #[test]
     fn rejects_auto_options_for_manual_commands() {
         assert!(parse(&args(&["--once", "s", "75"])).is_err());
-        assert!(parse(&args(&["--interval", "5", "up", "5"])).is_err());
+    }
+
+    #[test]
+    fn rejects_the_removed_interval_option() {
+        assert!(parse(&args(&["--interval", "10"])).is_err());
     }
 }
