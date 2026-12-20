@@ -10,6 +10,14 @@ Automatic ambient-light control and manual brightness control.
 - Maps illuminance with the same quadratic curve as `auto_bl`.
 - Rounds automatic targets to 10% steps to reduce flicker.
 - Hardcodes the allowed screen brightness range to 20% through 80%.
+- Turns the keyboard backlight on to its lowest non-zero level at 20 lux or
+  below, and off at 50 lux or above. The gap between those thresholds forms a
+  hysteresis band that prevents flicker.
+- Leaves a non-zero keyboard-backlight level alone in the dark, so a manually
+  selected medium or high level is not overwritten.
+- Detects keyboard-backlight changes made outside autobl (for example with the
+  ASUS Fn keys) and leaves the keyboard backlight alone for 30 minutes.
+- Skips keyboard-backlight control on systems without a `kbd_backlight` LED.
 - Checks every 10 seconds, but at those checks only changes brightness when
   the target differs by at least 40 percentage points. For example, a change
   from 20% to 60% is applied immediately.
@@ -24,7 +32,10 @@ Automatic ambient-light control and manual brightness control.
 - Suppresses automatic control for 30 minutes after a manual adjustment.
 - Uses `/sys/class/backlight/amdgpu_bl1`, falling back to
   `/sys/class/backlight/intel_backlight`.
-- Uses systemd-logind `Session.SetBrightness` over D-Bus.
+- Uses `/sys/class/leds/asus::kbd_backlight` for the keyboard backlight, with a
+  fallback to the first LED whose name contains `kbd_backlight`.
+- Uses systemd-logind `Session.SetBrightness` over D-Bus for both the
+  `backlight` and `leds` subsystems.
 
 ## Build
 
@@ -55,9 +66,9 @@ autobl down 5      # subtract 5% of the full range
 autobl c           # print current brightness percentage
 ```
 
-Every manual command clamps the final value to 20..80% and suppresses
-automatic changes for 30 minutes. Manual values do not need to be on a 10%
-step.
+Every manual command clamps the final screen value to 20..80% and suppresses
+automatic screen and keyboard changes for 30 minutes. Manual values do not need
+to be on a 10% step.
 
 Useful one-shot and test options:
 
@@ -86,5 +97,5 @@ The daemon and manual commands share lock and suppression state under
 they use the same state directory.
 
 Brightness changes use the per-session logind D-Bus method and therefore do
-not require `sudo`. The automatic daemon must run as the logged-in user in an
-active logind session.
+not require `sudo` or a privileged udev rule. The automatic daemon must run as
+the logged-in user in an active logind session.

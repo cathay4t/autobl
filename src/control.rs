@@ -1,10 +1,14 @@
-use std::{error::Error, time::SystemTime};
+use std::{
+    error::Error,
+    time::{Instant, SystemTime},
+};
 
 use crate::{
     ambient::AmbientLightSensor,
     backlight::{Backlight, MAX_BRIGHTNESS_PERCENT, MIN_BRIGHTNESS_PERCENT},
+    keyboard_backlight::{self, KeyboardBacklight},
     lid::LidSwitch,
-    state::RuntimeState,
+    state::{MANUAL_SUPPRESSION, RuntimeState},
 };
 
 pub const FAST_CHANGE_PERCENT: u64 = 40;
@@ -23,6 +27,10 @@ pub struct AutomaticControl {
     lid_discovered: bool,
     sensor: Option<AmbientLightSensor>,
     backlight: Option<Backlight>,
+    keyboard: Option<KeyboardBacklight>,
+    keyboard_discovered: bool,
+    keyboard_expected_raw: Option<u64>,
+    keyboard_suppressed_until: Option<Instant>,
 }
 
 impl AutomaticControl {
@@ -34,11 +42,16 @@ impl AutomaticControl {
             lid_discovered: false,
             sensor: None,
             backlight: None,
+            keyboard: None,
+            keyboard_discovered: false,
+            keyboard_expected_raw: None,
+            keyboard_suppressed_until: None,
         }
     }
 
-    /// Adjust brightness only when the target differs from the current value
-    /// by at least `minimum_change` percentage points.
+    /// Adjust the screen and keyboard backlights when their targets differ
+    /// enough from the current state. The screen threshold is passed in by the
+    /// periodic scheduler; keyboard changes use their own hysteresis.
     pub fn check(&mut self, minimum_change: u64) -> Result<(), Box<dyn Error>> {
         if self.lid_closed()? {
             return Ok(());
@@ -59,6 +72,21 @@ impl AutomaticControl {
         }
 
         let lux = self.read_lux()?;
+
+        // Attempt both even if one fails. A missing or failing screen
+        // backlight must not prevent keyboard-backlight control.
+        let screen_result = self.adjust_screen(lux, minimum_change);
+        let keyboard_result = self.adjust_keyboard(lux);
+        screen_result?;
+        keyboard_result?;
+        Ok(())
+    }
+
+    fn adjust_screen(
+        &mut self,
+        lux: f64,
+        minimum_change: u64,
+    ) -> Result<(), Box<dyn Error>> {
         let target = target_percent(lux);
         let current = self.current_percent()?;
 
@@ -76,6 +104,83 @@ impl AutomaticControl {
 
         self.set_brightness(target)?;
         Ok(())
+    }
+
+    fn adjust_keyboard(&mut self, lux: f64) -> Result<(), Box<dyn Error>> {
+        if !self.keyboard_discovered {
+            self.keyboard = KeyboardBacklight::discover()?;
+            self.keyboard_discovered = true;
+        }
+
+        let Some(keyboard) = self.keyboard.as_ref() else {
+            return Ok(());
+        };
+        let max_raw = keyboard.max_raw();
+        let current = match keyboard.current_raw() {
+            Ok(current) => current,
+            Err(error) => {
+                self.reset_keyboard();
+                return Err(error.into());
+            }
+        };
+
+        // A change we did not make came from the Fn keys or another program.
+        // Respect it for the same period as a manual screen adjustment.
+        if let Some(expected) = self.keyboard_expected_raw {
+            if current != expected {
+                self.keyboard_expected_raw = Some(current);
+                self.keyboard_suppressed_until =
+                    Some(Instant::now() + MANUAL_SUPPRESSION);
+                return Ok(());
+            }
+        } else {
+            self.keyboard_expected_raw = Some(current);
+        }
+
+        if self
+            .keyboard_suppressed_until
+            .is_some_and(|deadline| deadline > Instant::now())
+        {
+            return Ok(());
+        }
+        self.keyboard_suppressed_until = None;
+
+        let Some(target) =
+            keyboard_backlight::target_raw(max_raw, lux, current)
+        else {
+            return Ok(());
+        };
+        if self.dry_run {
+            return Ok(());
+        }
+
+        // The lid may have closed after the initial check.
+        if self.lid_closed()? {
+            return Ok(());
+        }
+
+        let result = self
+            .keyboard
+            .as_ref()
+            .expect("keyboard was just read")
+            .set_raw(target);
+        match result {
+            Ok(raw) => {
+                self.keyboard_expected_raw = Some(raw);
+                Ok(())
+            }
+            Err(error) => {
+                self.reset_keyboard();
+                Err(error.into())
+            }
+        }
+    }
+
+    fn reset_keyboard(&mut self) {
+        self.keyboard = None;
+        self.keyboard_discovered = false;
+        self.keyboard_expected_raw = None;
+        self.keyboard_suppressed_until = None;
     }
 
     fn lid_closed(&mut self) -> Result<bool, Box<dyn Error>> {

@@ -111,7 +111,7 @@ impl Backlight {
                 format!("brightness value {raw} does not fit in a D-Bus u32"),
             )
         })?;
-        logind::set_brightness(&self.name, brightness)?;
+        logind::set_backlight_brightness(&self.name, brightness)?;
         Ok(raw)
     }
 
